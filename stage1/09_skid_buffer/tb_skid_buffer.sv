@@ -26,6 +26,7 @@ module tb_skid_buffer;
   logic [DW-1:0] data_fifo[$];//记录上游握手成功时候的数据
   logic [DW-1:0] temp_out_data;
   int error_cnt = 0;
+  int out_cnt = 0;   //下游握手成功的次数（传输个数）
   logic pre_out_valid,pre_out_ready;
   logic [DW-1:0] pre_out_data;
 
@@ -34,6 +35,14 @@ module tb_skid_buffer;
      clk = 0;
      forever #10 clk = ~clk;
   end
+
+  // 【新增】超时：DUT 卡住（比如 in_ready 一直为 0）时 send_data 会一直等，到时间强制结束
+  initial begin
+    #1ms;
+    $display("ERROR 超时：仿真 1ms 还没结束");
+    $finish;
+  end
+
   // TODO：上游驱动：按握手规则发数据（in_valid 拉高后，没握手成功前 in_valid 和 in_data 保持不变）
   //       in_valid 出现的概率可调
   task automatic send_data(int valid_prob);
@@ -67,6 +76,7 @@ module tb_skid_buffer;
     else begin 
       //下游取出数据，需要先取出数据再记下数据，因为当拍记下的数据当拍不能取出（data_fifo是阻塞赋值，如果先记下数据，下游可能会取出当拍计入的数据）
       if(out_valid===1'b1&&out_ready===1'b1) begin//out_valid=1才说明取出的数据有效
+        out_cnt++;
         temp_out_data = data_fifo.pop_front();
         if(temp_out_data!==out_data) begin 
           error_cnt++;
@@ -90,6 +100,7 @@ module tb_skid_buffer;
 
   initial begin 
     int seed = 1;
+    int cnt_before;   //满吞吐段开始前的传输个数
     //上游发完之后需要通知下游，上游没有发送完下游不能停止接收
     //如果上游没有发送完，下游停止接收了，in_ready=0发送不进去会导致一直卡在send_data函数中
     int send_done = 0;//上游发完的标志
@@ -104,10 +115,16 @@ module tb_skid_buffer;
     @(negedge clk);
     rst = 1'b0;
     //       2. 满吞吐：上游一直有数据、下游一直 ready，连续传若干个数据，检查每拍都能传一个
+    cnt_before = out_cnt;
     fork
       repeat(50) send_data(100);
       repeat(50) receive_data(100);
     join
+    //50 拍里第 1 拍数据还没到输出，应该正好出来 49 个；半吞吐的 DUT 只有 25 个左右
+    if(out_cnt - cnt_before != 49) begin
+      error_cnt++;
+      $display("ERROR 满吞吐：50 拍只传了 %0d 个，期望 49 个", out_cnt - cnt_before);
+    end
     //       3. 下游反压：下游 ready 随机，上游一直有数据
     fork
       begin repeat(50) send_data(100); send_done = 1; end
@@ -124,7 +141,7 @@ module tb_skid_buffer;
     repeat(2000) receive_data(100);
     if(data_fifo.size()!==0) error_cnt++;
     //       6. 打印一行汇总：全部正确打印 PASS，否则打印 ERROR 和错误个数；加超时，卡住也要结束
-    if(error_cnt == 0) $display("PASS seed:%0d", seed);
+    if(error_cnt == 0) $display("PASS seed:%0d,transCnt:%0d", seed, out_cnt);  
     else               $display("ERROR seed:%0d,errCnt:%0d", seed, error_cnt);
     $finish;
   end
